@@ -88,8 +88,24 @@ python3 -m ubi_toolkit.ubipack -K /path/out   # clean generated output dirs
 
 ### Option B — `uv tool install` (isolated environment)
 
-Works from the cloned tree, a local path, a built wheel, or **directly from
-GitHub (no clone needed, always the latest version)**:
+First install `uv` itself (one-time, pick one method):
+
+```sh
+# official installer (Linux / macOS) — installs to ~/.local/bin
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# or via pip / pipx
+pip install uv          # or: pipx install uv
+
+# or via package manager
+brew install uv         # macOS (Homebrew)
+# winget install astral-sh.uv         # Windows (winget)
+```
+
+Verify it's on PATH: `uv --version` (add `~/.local/bin` to PATH if needed).
+
+Then install ubipack — from the cloned tree, a local path, a built wheel, or
+**directly from GitHub (no clone needed, always the latest version)**:
 
 ```sh
 # latest iteration straight from GitHub — version-independent
