@@ -1144,8 +1144,9 @@ Examples:
                    help="Preserve tempdirs instead of cleaning them up")
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Enable DEBUG logging")
+    from ubi_toolkit import __version__ as _ver
     p.add_argument("--version", action="version",
-                   version="ubipack 1.12.0")
+                   version=f"ubipack {_ver}")
     return p
 
 

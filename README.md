@@ -1,391 +1,346 @@
 # ubipack — UBI Firmware Analysis & Surgical Repacking Toolkit
 
-> **v1.13.0** — **assumption-free geometry**: every value (page, OOB, PEB,
-> VID offset, LEB) is derived from the image and forensically cross-verified
-> at run time — nothing is fixed a priori. Highlights:
-> - duplicate-EC-header dedupe (vendor redundant page writes no longer
->   shatter PEB detection into thousands of micro-regions)
-> - dynamic candidate-geometry synthesis (raw-EB decomposition catches
->   exotic layouts beyond the standard NAND table)
-> - geometry cross-verification with confidence verdict (EC CRCs + VID
->   placement at the declared offset)
-> - VID-header offset probing from image evidence (declared ≠ observed)
-> - attach-aware region grouping (new layout-volume boundaries + physical
->   gaps; image_seq no longer splits volumes that span banks)
-> - stride-aliased tie-breaks: global VID-alignment score, global FF-density,
->   UBIFS FS-content decisive tier
-> - propagate resolved VID offset into region carving and LEB assembly
-> - usage guide: `ubi_toolkit/USAGE.md`
->
-> **v1.12.0** — ubipack gets smart about extraction quality and anomaly
-> duality. **`--carve`**: raw NAND/UBI flash dump → SquashFS volume, with
-> full anomaly detection (OOB interleave strip, wear detection, bit-flipped
-> VID lnum cross-check, redundant-copy scoring, gap detection — all
-> resolved, none silently ignored). **Post-extraction health gate**: every
-> extracted filesystem is deep-checked — **SquashFS, JFFS2, CramFS, UBIFS,
-> DTB, uImage kernels, gzip/xz/cpio initramfs** — via format-specific
-> structural walks (metadata chains, node CRCs, device-tree tokens, image
-> CRCs), not just magic-number sniffing. A damaged volume triggers
-> evidence-gated healing from alternative LEB assemblies (physical PEB
-> order vs logical lnum order), the healthiest wins, and pre-heal bytes
-> are kept as `<volume>.orig.<ext>`.
-> **`--dual-output` repack**: build **two** UBI images — one with the
-> anomaly **fixed**, one preserving the original anomaly **verbatim**.
->
-> **v1.11.0** — new `--splice` operation: write repacked regions **back into
-> the original interleaved dump**. ubipack could recover an ECC-interleaved
-> dump and surgically repack a volume, but the repacked clean image had no
-> page-faithful path back into the raw dump (the vendor upgrader re-derives
-> ECC; a chip programmer needs the interleaved page bytes). `--splice`
-> re-derives the page layout from the dump, replaces only the FS slices of
-> changed pages from the repacked image, and **carries every non-FS slice
-> (inline ECC, OOB-rescue bytes) over verbatim** — bit-faithful page
-> geometry, untouched bytes everywhere else. Internally verified end-to-end:
-> deinterleaving the spliced dump reproduces the repacked region byte-exact,
-> and re-analyzing it re-extracts the repacked volume byte-exact.
->
-> **v1.10.1** — repack fixes found in real use: **mirror-copy volumes**
-> (vendor regions that carry the same volume twice, byte-identical) no longer
-> abort repack with `E_AMBIGUOUS_MAPPING` — identical copy groups collapse to
-> one canonical LEB set and **every copy is patched identically** (UBI picks
-> the highest-sqnum claimant at runtime); divergent duplicates still error.
-> The roundtrip gate now accepts an extracted volume that carries `--auto-fix`
-> single-bit repairs the region does not have (long multi-bit runs still
-> fail). Repack help examples: full recover → modify → repack sequence, and
-> `-n` documented as the analysis dir (not the output dir).
->
-> **v1.10.0** — donor-based recovery, made honest. The anomaly pre-scan now
-> runs on **every** analyze: an ECC-interleaved dump analyzed without
-> `--auto-fix` exits 3 with the exact rerun hint instead of silently
-> extracting page-shifted (corrupt) volumes. `--reference` accepts a full
-> image, a volume, **or a vendor sysupgrade package** (its clean volume is
-> extracted automatically). New `--restore-reference`: when an extracted
-> volume differs from the trusted donor beyond single-bit rot (layout/
-> reassembly/version drift), the donor's bytes are restored verbatim
-> (size-clamped) instead of skipped. Reference-free `--auto-fix` still
-> works (layout self-adjudicated from the image's own xz-checksummed
-> metadata) but now prints an explicit note that residual single-bit rot
-> may remain — donor references give byte-exact output.
->
-> **v1.3.0** — volume-level `--reference` (layout adjudication by content
-> matching + extracted-volume patching) and `strip_page_layout()`.
->
-> **v1.2.0** — `ubi_toolkit/anomaly.py` and
-> `ubipack --auto-fix/--reference` — a fail-fast anomaly pre-scan (exit 3 with
-> an exact rerun hint) covering bit rot vs a reference image, inline-ECC page
-> layouts, CRC-convention variants, and single-bit VID repair, generalized to
-> any geometry. Plus `case_studies/`: a documented real-world NAND recovery as
-> a self-contained reference module (`ubi_toolkit/case_studies/`). Read-only
-> reference code for the anomaly engine; not wired into any CLI operation.
-> See `case_studies/README.md`.
+**Repository:** <https://github.com/BM120395/ubi_toolkit>
+**Companion tool:** `sqpack` (SquashFS repacking) — <https://github.com/BM120395/sqpack_toolkit>
 
-A unified CLI that wraps the UBI analyst + surgical repacker scripts into
-a single installable command. Mirrors the `sqpack` architecture: top-level
-launcher + Python package + `pyproject.toml` console-script entry point.
+---
 
-## Dependencies
+## Introduction
 
-The core `ubipack` CLI runs on the **Python standard library only** — no
-required third-party packages.
+`ubipack` is a Python toolkit for analyzing, extracting, repairing and
+repacking **raw NAND / UBI firmware images** (router, IoT and embedded Linux
+devices).
 
-| Dependency | Required? | Used for | Install command |
-|---|---|---|---|
-| Python 3.8+ | ✅ required | runtime | system Python |
-| `tkinter` | ⚪ optional | GUI (file picker / dialogs in analyst) | `sudo apt install python3-tk` (Debian/Ubuntu) |
-| `tqdm` | ⚪ optional | progress bars during long scans | `uv tool install --with tqdm .` or `pip install tqdm` |
+Its defining property: **no fixed geometry assumptions**. Page size, OOB
+size, PEB/erase-block size, VID-header offset and LEB size are **derived
+from the image itself** and then **cross-verified against independent
+on-image evidence** (EC CRCs, VID placement, volume data) before being used.
+A confidence verdict is logged; manual overrides remain available for
+pathological dumps.
 
-Both optional modules are **guarded** — if absent, the tool falls back to a
-no-GUI / no-progress mode and everything else works normally. Install them
-only if you want the GUI or progress bars:
+### Applications
+
+- Extract complete root filesystems (SquashFS, UBIFS, JFFS2, CramFS) from
+  vendor firmware dumps or NAND chip reads.
+- Recover volumes from worn / ECC-interleaved / bit-rotted flash images.
+- Modify a volume and repack the firmware — byte-exact placement of all
+  untouched data, including inline ECC and OOB bytes.
+- Compare two firmware revisions at the UBI volume level.
+- Validate whether a dump is flash-native (chip dump vs clean UBI image).
+
+### Features
+
+| Area | Capability |
+|---|---|
+| Geometry | Auto-derived page/OOB/PEB/VID/LEB + cross-verification confidence; manual override flags |
+| Vendor quirks | Duplicate EC headers, ECC-interleaved data areas, inverted `~crc32` CRCs, stride-aliased layouts |
+| Multi-bank images | Attach-aware region grouping — A/B rootfs banks stay complete |
+| Health gate | Structural deep-check of every extracted filesystem; evidence-gated healing from alternative LEB assemblies (original bytes preserved as `.orig`) |
+| Repair | `--auto-fix` for ECC/bit-rot; `--reference` donor image for byte-exact recovery |
+| Repack | Surgical volume replacement (`-r`) and page-faithful write-back into the original dump (`--splice`) |
+| Safety | Deduplicated volumes, bounded assembly caps, self-test suite |
+
+---
+
+## Requirements
+
+| Requirement | Version |
+|---|---|
+| Python | **3.8+** (standard library only — no mandatory third-party packages) |
+| OS | Linux, macOS, Windows (WSL recommended on Windows) |
+| Optional — used only for verification examples below | `unsquashfs` (`squashfs-tools`) |
+
+Optional extras: `tqdm` (progress bars) — guarded; the CLI works normally
+without it. **Everything else ships pure-stdlib.**
+
+---
+
+## Installation
+
+### Option A — Self-install (no pip / uv / venv needed, recommended)
+
+The toolkit installs itself: it copies the package under `--prefix` and
+writes a `ubipack` shim, tracked by an uninstall manifest. No pip, no uv,
+no virtualenv, no sudo (default prefix `~/.local`).
 
 ```sh
-# uv — with both optional extras
-uv tool install --with tqdm ./
+# 1. Clone the repo (or download a release tarball and extract it)
+git clone https://github.com/BM120395/ubi_toolkit.git
+cd ubi_toolkit
 
-# pip
-pip install .[tqdm]
-
-# tkinter (system package, Python 3.x)
-sudo apt install python3-tk   # Debian / Ubuntu
-# macOS ships with Tk bundled; Windows includes it by default
+# 2. Install
+python3 -m ubi_toolkit.ubipack --install      # or: ./ubipack.py --install
 ```
 
-## Install
+Ensure `~/.local/bin` is on your PATH (usually already the case):
 
-There are five ways to install it. Pick one.
-
-### Option A — self-install (no pip/uv/venv needed, recommended)
-
-Since v1.6.0 ubipack manages its own installation: it copies the pure-stdlib
-package under `--prefix` and writes a `ubipack` shim, tracked by an uninstall
-manifest. No pip, no uv, no virtualenv, no sudo (default prefix `~/.local`).
-
-```bash
-# from a release tarball or a git clone of this repo
-python3 -m ubi_toolkit.ubipack --install     # or: ./ubipack.py --install
+```sh
+export PATH="$HOME/.local/bin:$PATH"   # add to your shell rc if needed
 ```
 
-Lifecycle shortcuts:
+Other self-management commands (run the same way):
 
-| Command | Effect |
-|---|---|
-| `ubipack --install` (`-I`) | install / upgrade in place (idempotent) |
-| `ubipack --upgrade` | fetch the latest tarball from GitHub and reinstall |
-| `ubipack --upgrade-url URL` | upgrade from a custom tarball URL or local path |
-| `ubipack --uninstall` (`-U`) | manifest-driven uninstall (removes only what it created) |
-| `ubipack --uninstall --force` | also remove a foreign (non-lifecycle) shim |
-| `ubipack -K DIR` (`--clean`) | list generated sidecars (`*.autofix.bin`, `*.layout.bin`) — dry run |
-| `ubipack -K DIR --yes` | apply the cleanup |
-| `ubipack ... --prefix DIR` | install location (default `~/.local`) |
-
-A pre-existing non-lifecycle `ubipack` shim (uv/pipx/pip) is never silently
-replaced — it is backed up to `ubipack.pre-lifecycle` first. GitHub-upgrade
-works from the very first self-install:
-
-```bash
-python3 -m ubi_toolkit.ubipack --install   # once
-ubipack --upgrade                          # every later version
+```sh
+python3 -m ubi_toolkit.ubipack --uninstall    # remove installed copy
+python3 -m ubi_toolkit.ubipack --upgrade      # refresh installed copy from this tree
+python3 -m ubi_toolkit.ubipack -K /path/out   # clean generated output dirs
 ```
 
-### Option B — `uv tool install` (isolated, pre-built venv)
+### Option B — `uv tool install` (isolated environment)
 
-Installs `ubipack` as a standalone command in its own virtual environment:
+Works from the cloned tree, a local path, a built wheel, or **directly from
+GitHub (no clone needed, always the latest version)**:
 
-```bash
-# from the toolkit directory
-uv tool install ./ubi_toolkit_v1.0
+```sh
+# latest iteration straight from GitHub — version-independent
+uv tool install git+https://github.com/BM120395/ubi_toolkit.git
 
-# or from anywhere, pointing at the directory
-uv tool install /path/to/ubi_toolkit_v1.0
+# or from the cloned repo directory
+git clone https://github.com/BM120395/ubi_toolkit.git
+uv tool install ./ubi_toolkit
 
-# or straight from the built wheel
-uv tool install ./dist/ubi_toolkit-<version>-py3-none-any.whl
+# or from an arbitrary local checkout
+uv tool install /path/to/ubi_toolkit
+
+# with the optional progress-bar extra
+uv tool install --with tqdm git+https://github.com/BM120395/ubi_toolkit.git
 ```
 
-After install, `ubipack` is on `PATH` (via `~/.local/bin/ubipack`).
-Include optional extras at install time:
-
-```bash
-uv tool install --with tqdm ./ubi_toolkit_v1.0   # + progress bars
-```
+After install, `ubipack` is on PATH via `~/.local/bin/ubipack`.
 
 ### Option C — `pipx install`
 
-```bash
-# from the toolkit directory
-pipx install ./ubi_toolkit_v1.0
+Same source flexibility as `uv`:
 
-# or from anywhere, pointing at the directory
-pipx install /path/to/ubi_toolkit_v1.0
+```sh
+# latest iteration straight from GitHub
+pipx install git+https://github.com/BM120395/ubi_toolkit.git
 
-# or straight from the built wheel
-pipx install ./dist/ubi_toolkit-<version>-py3-none-any.whl
+# or from the cloned repo directory
+pipx install ./ubi_toolkit
+
+# optional extras afterwards
+pipx inject ubipack tqdm
 ```
 
-Optional extras after install: `pipx inject ubipack tqdm` (progress bars).
+### Option D — `pip` in a virtual environment
 
-### Option D — `pip` in a venv
+```sh
+git clone https://github.com/BM120395/ubi_toolkit.git
+cd ubi_toolkit
 
-```bash
 python3 -m venv .venv && . .venv/bin/activate
 
-# from inside the toolkit directory
-pip install .
+pip install .                 # from inside the repo
+# pip install /path/to/ubi_toolkit      # from anywhere
+# pip install -e .                      # editable (live code changes)
+# pip install .[tqdm]                   # with optional extras
 
-# or from anywhere, pointing at the directory
-pip install /path/to/ubi_toolkit_v1.0
-
-# or straight from the built wheel
-pip install ./dist/ubi_toolkit-<version>-py3-none-any.whl
-
-# editable install (live code changes, run from the toolkit directory)
-pip install -e .
-
-# with optional extras
-pip install .[tqdm]
+# no-clone alternative (latest version)
+pip install git+https://github.com/BM120395/ubi_toolkit.git
 ```
 
-### Option E — install from the prebuilt distribution files
+### Option E — Install from the prebuilt distribution files
 
-`dist/` contains both packaging formats, built from this exact tree:
+`dist/` (in the repo or release assets) contains both packaging formats:
 
-```bash
+```sh
 uv tool install ./dist/ubi_toolkit-<version>-py3-none-any.whl   # wheel
-pip install ./dist/ubi_toolkit-<version>-py3-none-any.whl
-pip install ./dist/ubi_toolkit-<version>.tar.gz                 # sdist
+pip install     ./dist/ubi_toolkit-<version>-py3-none-any.whl   # wheel
+pip install     ./dist/ubi_toolkit-<version>.tar.gz             # sdist
 ```
 
 ### No-install quickstart
 
-Run the top-level launcher directly (no install needed):
+Run the top-level launcher directly after cloning (no install needed):
 
-```bash
+```sh
+git clone https://github.com/BM120395/ubi_toolkit.git
+cd ubi_toolkit
 python3 ubipack.py --help
 ```
 
-### Verifying the install
+### Verify the installation
 
-```bash
-ubipack --version      # → ubipack 1.6.0
-ubipack -t             # toolchain + submodules + lifecycle round-trip check
-python3 -m unittest tests.test_lifecycle -v   # test suite (from the repo root)
+```sh
+ubipack --version                      # prints e.g. "ubipack 1.13.0"
+ubipack -t                             # toolchain + submodule + self-test
+python3 -m unittest discover -s tests -v   # full test suite (from the repo root)
 ```
 
-## Operations
+---
 
-One operation per invocation, selected by a single short flag (sqpack style):
+## Usage
 
-| Flag | Operation    | Purpose                                                 |
-|------|--------------|---------------------------------------------------------|
-| `-a` | `analyze`    | Scan firmware, detect NAND geometry, extract UBI regions|
-| `-x` | `extract`    | Alias for `analyze` (always writes extraction)          |
-| `-r` | `repack`     | Surgical clean-UBI replace of one or more volumes       |
-| `--splice` | `splice` | Write repacked regions back into the original dump (v1.11.0) |
-| `--carve` | `carve`   | Raw NAND/UBI dump → SquashFS volume with anomaly resolution (v1.12.0) |
-| `-c` | `compare`    | Compare two analysis directories                        |
-| `-V` | `verify`     | Re-audit analysis output (VID CRC + EC magic/CRC)       |
-| `-t` | `self-test`  | Toolchain availability + submodule import sanity        |
+One operation per invocation, selected by a single flag (sqpack style).
+General form:
 
-Lifecycle (v1.6.0): `-I/--install` · `-U/--uninstall` · `--upgrade` ·
-`-K/--clean PATH` — see *Installation, Option A*. The anomaly pre-scan runs
-on every analyze. Repairable anomalies fail fast (exit 3) unless
-`--auto-fix` is given; `--reference KNOWN_GOOD` enables bit-rot evidence
-(image, volume, or vendor sysupgrade package) and `--restore-reference`
-canonicalizes extracted volumes from the trusted donor.
+```sh
+ubipack <operation> -s FIRMWARE -o OUTPUT_DIR [options]
+```
 
-### Extraction health gate (v1.12.0)
+### Operation flags
 
-Every extracted filesystem is deep-checked after extraction, with a
-format-specific structural walker:
+| Flag | Operation | Purpose |
+|---|---|---|
+| `-a` / `-x` | analyze / extract | Detect NAND geometry, extract UBI regions + inner filesystems |
+| `-r` | repack | Surgically replace one or more volumes inside a clean UBI region |
+| `--splice` | splice | Write repacked regions **back into the original interleaved dump** |
+| `--carve` | carve | Raw NAND/UBI dump → SquashFS volume with anomaly resolution |
+| `-c` | compare | Compare two analysis directories (e.g. before vs after mod) |
+| `-V` | verify | Re-audit existing analysis output (VID CRC + EC magic/CRC) |
+| `-t` | self-test | Toolchain availability + submodule import sanity |
+| `-I` / `-U` / `--upgrade` / `-K` | lifecycle | Self-install / uninstall / upgrade / clean (see Option A) |
 
-| Format | Deep check |
-|--------|-----------|
-| SquashFS | superblock pointers, inode/dir metadata chains, root inode, fragment table |
-| JFFS2 | node chain: magic, totlen, header CRCs, erased-space runs |
-| CramFS | superblock fields, block/file counts, image CRC |
-| UBIFS | node chain: magic, CRC (both conventions), length/alignment walk, SB node presence |
-| DTB | header fields, token-level dt_struct walk, node nesting balance |
-| uImage | header CRC + payload CRC (bounded) |
-| initramfs | compression wrapper (gzip/xz decoded; zstd/bzip2/lz4 header-level), cpio newc entry walk |
+### Key options
 
-If the structural walk finds damage, ubipack automatically attempts
-healing from alternative LEB assemblies (physical PEB order vs logical
-order), keeps the healthiest, and records the repair in the analysis
-tree. Outcomes appear as `[FS-CHECK]` / `[FS-HEAL]` log lines. Pre-heal
-bytes are kept as `<volume>.orig.<ext>` and listed in
-`.heal_report.json`, so `repack --dual-output` can build the
-anomaly-preserving image. uImage/FIT boot images found outside the UBI
-region are deep-checked too (`[BOOT-IMG] ... health=`).
+| Option | Meaning |
+|---|---|
+| `-s FILE` | Input firmware image |
+| `-o DIR` | Output directory |
+| `-n DIR` | **Analysis directory** (contains `ubi/region_N/clean_ubi.img`) — the *source* for repack/splice, not the output |
+| `--repacked DIR` | Directory holding repacked images (for `--splice`) |
+| `--auto-fix` | Repair detected ECC/bit-rot anomalies (preview with `--dry-run`) |
+| `--reference FILE` | Trusted donor (full image / a volume / vendor sysupgrade package) for byte-exact recovery |
+| `--restore-reference` | Restore donor volume bytes verbatim beyond single-bit rot |
+| `--page-size N` / `--oob-size N` | Manual page/OOB override (hex or decimal) |
+| `--peb-size N` / `--leb-size N` | Manual PEB/LEB override |
+| `--clean-ubi` | Input is already OOB-stripped (a clean UBI image) |
+| `--force-geometry` | Skip detection, honor the manual overrides strictly |
+| `--replace regionN:NAME=FILE` | Substitute volume `NAME` with `FILE` at repack time (repeatable) |
+| `--dual-output` | Emit two images: anomaly-fixed and as-original |
+| `--report-only` | Analyze without writing volume files |
 
-The intended division of labor: **ubipack fixes UBI-level anomalies and
-extracts a proper filesystem; sqpack then unpacks/repacks that
-filesystem.**
+Anomaly behavior: a repairable anomaly **fails fast (exit 3)** unless
+`--auto-fix` is given. Extraction finishes with a health gate: every
+filesystem is structurally walked; if damage is found, healing is attempted
+from alternative LEB assemblies and the pre-heal bytes are kept as
+`<volume>.orig.<ext>`.
 
-## Examples
+### Examples
 
-```bash
-# Analyze a raw firmware blob and extract UBI regions + inner filesystems
-ubipack -a -s firmware.bin -o analysis_out/
+```sh
+# 1. Extract a raw firmware dump (regions + volumes + boot images)
+ubipack -x -s router_dump.bin -o out/
 
-# Force NAND geometry when autodetect fails
-ubipack -a -s firmware.bin -o analysis_out/ \
-    --force-geometry --page-size 0x800 --oob-size 0x40 --peb-size 0x20000
+# 2. Same, but the dump carries repairable ECC interleaving
+ubipack -x -s worn_dump.bin -o out/ --auto-fix
 
-# Surgical replace of one volume inside an analyzed clean UBI region
-# -n = the ANALYSIS directory (holds ubi/region_0/clean_ubi.img),
-#     NOT the repack output; -o = where the repacked images go
-ubipack -r -n analysis_out/ \
-    --replace region0:rootfs=/path/new_rootfs.squashfs \
-    -o repacked/
+# 3. Byte-exact recovery using a trusted donor image
+ubipack -x -s worn_dump.bin -o out/ --auto-fix --reference known_good.bin
 
-# Full recover -> modify -> repack sequence
-ubipack -a -s dump.bin -o out/ --auto-fix --reference sysupgrade.bin
-# ... modify out/ubi/region_0/volumes/vol_0_squashfs.squashfs ...
-ubipack -r -n out/ \
-    --replace region0:squashfs=out/ubi/region_0/volumes/vol_0_squashfs_mod.squashfs \
-    -o repacked/ --yes
+# 4. Geometry override (when the confidence log says "low")
+ubipack -x -s dump.bin -o out/ --page-size 2048 --oob-size 128 --force-geometry
 
-# Preflight (validate capacities without writing)
-ubipack -r -n analysis_out/ \
-    --replace region0:rootfs=/path/new_rootfs.squashfs --dry-run
+# 5. Input is already a clean UBI image
+ubipack -x -s clean_ubi.img -o out/ --clean-ubi
 
-# Multi-region / multi-volume replacement
-ubipack -r -n analysis_out/ \
-    --replace region0:rootfs=/path/new_r0.squashfs \
-    --replace region1:rootfs=/path/new_r1.squashfs \
-    -o repacked/ --yes
+# 6. Modify a volume and repack (-n = the ANALYSIS dir from step 1)
+#    ... edit out/ubi/region_0/volumes/vol_0_squashfs.squashfs ...
+ubipack -r -n out/ -o out_repacked/ \
+    --replace region0:squashfs=patched.squashfs
 
-# Compare two analyses (e.g. before vs after firmware mod)
-ubipack -c --left before/ --right after/ -o diff.json
+# 7. Write the repacked region back into the ORIGINAL interleaved dump
+#    (inline ECC / OOB bytes carried over verbatim)
+ubipack --splice -n out/ --repacked out_repacked/
 
-# Verify integrity of a previously-produced analysis
-ubipack -V -n analysis_out/
+# 8. Compare original vs modified analyses
+ubipack -c -n out_original/ -o out_cmp/
 
-# Reference-free recovery of an ECC-interleaved dump (layout self-adjudicated;
-# prints a note that residual single-bit rot may remain)
-ubipack -a -s dump.bin -o out/ --auto-fix
+# 9. Verify a previously produced analysis tree
+ubipack -V -n out/
 
-# Byte-exact recovery with a trusted donor (full image, volume, or vendor
-# sysupgrade package all work); --restore-reference additionally restores
-# donor bytes verbatim when differences go beyond single-bit rot
-ubipack -a -s dump.bin -o out/ --auto-fix \
-    --reference sysupgrade.bin
-ubipack -a -s dump.bin -o out/ --auto-fix \
-    --reference donor_volume.squashfs --restore-reference
-
-# Write the repacked regions back into the ORIGINAL interleaved dump
-# (v1.11.0 --splice; the last step of recover -> modify -> repack -> write)
-# Only FS slices of changed pages are replaced; every non-FS slice
-# (inline ECC, OOB-rescue bytes) is carried over verbatim, so page
-# geometry stays bit-faithful for chip programmers. Layout is re-derived
-# from the dump itself and cross-checked against -n before writing.
-ubipack --splice -s firmware.bin -n out/ --repacked repacked/ \
-    -o firmware.spliced.bin
-
-# Sanity-check your toolchain
+# 10. Preflight / sanity
 ubipack -t
+ubipack --version
 ```
+
+Independent cross-check of an extracted SquashFS (optional tool):
+
+```sh
+unsquashfs -s out/ubi/region_0/volumes/*.squashfs
+```
+
+Exit codes: `0` success · `1` analysis error · `2` usage error ·
+`3` repairable anomaly present (rerun with `--auto-fix`).
+
+---
+
+## Supported Formats
+
+### Input
+
+- Raw NAND dumps with interleaved OOB/ECC data
+- Clean UBI images (`--clean-ubi`)
+- Vendor upgrade packages (BE size-prefixed headers auto-skipped)
+- Multi-region / multi-attach (A/B bank) UBI images
+
+### Extracted / verifiable filesystems and payloads
+
+| Format | Deep check performed |
+|---|---|
+| SquashFS 4.x | Superblock pointers, inode/dir metadata chains, root inode, fragment table |
+| UBIFS | Node-chain CRC walk (both CRC conventions), alignment, superblock presence |
+| JFFS2 | Node chain: magic, totlen, header CRCs, erased-space runs |
+| CramFS | Superblock fields, block/file counts, image CRC |
+| Device Tree (DTB) | Header fields, token-level `dt_struct` walk, node nesting (incl. swapped-offset vendor quirk) |
+| uImage (kernel / U-Boot) | Header CRC + bounded payload CRC |
+| Initramfs | Compression wrapper (gzip/xz/zstd/bzip2/lz4), cpio newc entry walk |
+
+---
 
 ## Project Layout
 
 ```
-ubi_toolkit/
-├── .gitignore             # Python build/cache outputs
-├── pyproject.toml         # setuptools, ubipack console-script entry
-├── README.md              # this file
-├── ubipack.py             # top-level launcher (run without install)
-└── ubi_toolkit/           # installable package
-    ├── __init__.py        # version, OPERATIONS, METADATA_FILENAME
-    ├── ubipack.py         # unified CLI dispatcher
-    ├── analyst.py         # UBI region detection + extract
-    ├── repacker.py        # Surgical volume replacement
-    ├── splice.py          # Page-faithful dump write-back (--splice, v1.11.0)
-    ├── ecc_runtime.py     # NAND ECC layout handling
-    ├── anomaly.py         # anomaly engine (ANOM-1..5) + --auto-fix
-    ├── bootimg.py         # uImage / FIT payload extraction
-    └── lifecycle.py       # self-install / uninstall / upgrade / clean
+ubi_toolkit/                       # repository root
+├── pyproject.toml                 # setuptools; exposes the `ubipack` console script
+├── README.md                      # this file
+├── LICENSE
+├── ubipack.py                     # top-level launcher (no-install usage)
+├── tests/                         # unit tests (unittest)
+├── dist/                          # prebuilt wheel + sdist
+├── case_studies/                  # worked recovery examples
+└── ubi_toolkit/                   # installable package
+    ├── __init__.py                # version, OPERATIONS, METADATA_FILENAME
+    ├── ubipack.py                 # unified CLI dispatcher
+    ├── analyst.py                 # geometry derivation + UBI/scanner/extractor + health gate
+    ├── carve.py                   # standalone carving pipeline (--carve)
+    ├── anomaly.py                 # anomaly engine (ANOM-1..5) + auto-fix
+    ├── fs_health.py               # structural filesystem validators
+    ├── repacker.py                # surgical volume replacement (-r)
+    ├── splice.py                  # page-faithful raw-dump write-back (--splice)
+    ├── bootimg.py                 # uImage / FIT payload extraction
+    ├── ecc_runtime.py             # NAND ECC runtime (BCH / Hamming)
+    ├── lifecycle.py               # self-install / uninstall / upgrade / clean
+    └── USAGE.md                   # additional detailed user guide
 ```
 
-## Submodules
+## Output Layout (after `ubipack -x`)
 
-The package vendors three UBI scripts unmodified. Drop in newer iterations
-of those scripts by overwriting the corresponding file inside `ubi_toolkit/` —
-the CLI dispatcher auto-uses whatever is there.
+```
+out/
+├── report.json                    # machine-readable forensic report
+├── report.txt                     # human-readable report
+├── firmware_header.bin            # vendor wrapper, if present
+├── .ubipack_meta.json             # session sidecar
+├── ubi/
+│   └── region_0/                  # one directory per detected UBI attach
+│       ├── clean_ubi.img          # OOB-stripped image (repack source)
+│       ├── raw_ubi.img            # raw slice of the original dump
+│       ├── headers/
+│       │   ├── ec_headers.json
+│       │   ├── vid_headers.json
+│       │   └── crc_convention.json
+│       └── volumes/               # assembled volumes (+ .orig when healed)
+│           ├── vol_0_....ubifs
+│           └── vol_1_rootfs.squashfs
+├── boot_images/                   # uImage payloads + boot_manifest.json
+└── other_fs/                      # filesystems found OUTSIDE any UBI region
+```
 
-| Module         | Source                              |
-|----------------|-------------------------------------|
-| `analyst`      | `ubi_analyst.py`                    |
-| `repacker`     | `clean_ubi_surgical_repacker.py`    |
-| `ecc_runtime`  | `ecc_runtime_progressive.py`        |
-
-## Iteration Discipline
-
-This is **v1.6.0**. As in the `sqpack` workflow, each new iteration
-(`v1.1.0`, `v1.2.0`, …) is a fresh directory copy; prior iterations stay
-frozen and remain installed/usable. Within an iteration, the named scope
-is the hard boundary — don't refactor across versions.
+---
 
 ## License
 
-Standard copyright notice, © 2026 Bharatiy, "All Rights Reserved".
+Standard copyright notice, © 2026 Bharatiy — **All Rights Reserved**.
 See `LICENSE` for full terms.
